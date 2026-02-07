@@ -1,0 +1,202 @@
+# Load necessary libraries
+library(ggplot2)
+library(dplyr)
+library(ggsignif)
+library(scales)
+
+#============================================================================
+# CONFIGURATION SECTION
+#============================================================================
+
+# Create example data
+set.seed(456)
+data <- data.frame(
+  treatment = factor(rep(c("A", "B", "C", "D"), times = c(30, 30, 30, 30))),
+  response = factor(c(
+    rep("Yes", 24), rep("No", 6),
+    rep("Yes", 15), rep("No", 15),
+    rep("Yes", 9), rep("No", 21),
+    rep("Yes", 6), rep("No", 24)
+  ))
+)
+
+your_data <- data
+group_column <- "treatment"
+outcome_column <- "response"
+outcome_success <- "Yes"
+plot_title <- "Response Percentage by Treatment Group"
+x_axis_label <- "Treatment Group"
+y_axis_label <- 'Percentage of "Yes" Responses (%)'
+correction_method <- "holm"
+significance_level <- 0.05
+
+#============================================================================
+# MAIN ANALYSIS
+#============================================================================
+
+your_data[[group_column]] <- factor(your_data[[group_column]])
+your_data[[outcome_column]] <- factor(your_data[[outcome_column]])
+
+plot_data <- your_data %>%
+  count(!!sym(group_column), !!sym(outcome_column)) %>%
+  group_by(!!sym(group_column)) %>%
+  mutate(
+    percent = n / sum(n) * 100,
+    total = sum(n)
+  ) %>%
+  ungroup() %>%
+  filter(!!sym(outcome_column) == outcome_success) %>%
+  mutate(label = paste0(n, "/", total, "\n(", sprintf("%.1f", percent), "%)"))
+
+fisher_test_pairwise <- function(data, group1, group2, grp_col, out_col) {
+  subset_data <- data %>% filter(!!sym(grp_col) %in% c(group1, group2))
+  cont_table <- table(subset_data[[grp_col]], subset_data[[out_col]])
+  test_result <- fisher.test(cont_table)
+  return(test_result$p.value)
+}
+
+treatment_levels <- levels(your_data[[group_column]])
+my_comparisons <- combn(treatment_levels, 2, simplify = FALSE)
+
+p_values <- sapply(my_comparisons, function(comp) {
+  fisher_test_pairwise(your_data, comp[1], comp[2], group_column, outcome_column)
+})
+
+p_values_adjusted <- p.adjust(p_values, method = correction_method)
+
+get_stars <- function(p, threshold = significance_level) {
+  sapply(p, function(pval) {
+    if (pval < 0.001) return("***")
+    if (pval < 0.01) return("**")
+    if (pval < threshold) return("*")
+    return("ns")
+  })
+}
+
+results_table <- data.frame(
+  Group1 = sapply(my_comparisons, `[`, 1),
+  Group2 = sapply(my_comparisons, `[`, 2),
+  Raw_p = round(p_values, 4),
+  Adjusted_p = round(p_values_adjusted, 4),
+  Sig = get_stars(p_values_adjusted)
+)
+
+annotations_full <- data.frame(
+  comparison = I(my_comparisons),
+  Group1 = sapply(my_comparisons, `[`, 1),
+  Group2 = sapply(my_comparisons, `[`, 2),
+  p_value_raw = p_values,
+  p_value_adjusted = p_values_adjusted,
+  significance = get_stars(p_values_adjusted),
+  label = get_stars(p_values_adjusted)
+)
+
+cat("\nAll Pairwise Comparisons:\n")
+print(results_table)
+
+#============================================================================
+# MANUAL VERIFICATION OF FISHER'S EXACT TEST
+#============================================================================
+
+cat("\n\n======== MANUAL FISHER'S EXACT TEST VERIFICATION ========\n")
+
+# Check specific comparison
+group1_name <- "A"
+group2_name <- "D"
+
+subset_data <- your_data %>% 
+  filter(!!sym(group_column) %in% c(group1_name, group2_name))
+
+cont_table <- table(subset_data[[group_column]], subset_data[[outcome_column]])
+
+cat("\nComparing:", group1_name, "vs", group2_name, "\n")
+cat("\nContingency Table:\n")
+print(cont_table)
+
+cat("\nProportions:\n")
+print(prop.table(cont_table, 1))
+
+fisher_result <- fisher.test(cont_table)
+
+cat("\nFisher's Exact Test Results:\n")
+cat("P-value:", format(fisher_result$p.value, digits = 6), "\n")
+cat("Odds Ratio:", format(fisher_result$estimate, digits = 3), "\n")
+cat("95% CI: [", format(fisher_result$conf.int[1], digits = 3), 
+    ",", format(fisher_result$conf.int[2], digits = 3), "]\n")
+
+# Find this comparison in our results
+function_pvalue <- p_values[which(sapply(my_comparisons, function(x) 
+  all(sort(x) == sort(c(group1_name, group2_name)))))]
+
+cat("\n*** Verification ***\n")
+cat("P-value from automated analysis:", format(function_pvalue, digits = 6), "\n")
+cat("P-value from manual test:       ", format(fisher_result$p.value, digits = 6), "\n")
+cat("Match:", isTRUE(all.equal(function_pvalue, fisher_result$p.value)), "✓\n")
+
+cat("\n==========================================================\n\n")
+
+#============================================================================
+# CONTINUE WITH PLOTTING
+#============================================================================
+
+significant_indices <- which(p_values_adjusted < significance_level)
+
+if (length(significant_indices) > 0) {
+  my_comparisons_sig <- my_comparisons[significant_indices]
+  annotations_sig <- annotations_full[significant_indices, ]
+  
+  cat("Significant Comparisons (p <", significance_level, "):\n")
+  print(results_table[significant_indices, ])
+  
+  y_positions <- seq(max(plot_data$percent) + 10, 
+                     max(plot_data$percent) + 10 + (length(my_comparisons_sig)-1)*8, 
+                     by = 8)
+} else {
+  cat("No significant comparisons found\n")
+  my_comparisons_sig <- list()
+  annotations_sig <- data.frame()
+  y_positions <- numeric(0)
+}
+
+n_groups <- length(treatment_levels)
+if (n_groups <= 9) {
+  group_colors <- setNames(RColorBrewer::brewer.pal(max(3, n_groups), "Set1")[1:n_groups], 
+                           treatment_levels)
+} else {
+  group_colors <- setNames(rainbow(n_groups), treatment_levels)
+}
+
+p <- ggplot(plot_data, aes(x = !!sym(group_column), y = percent, fill = !!sym(group_column))) +
+  geom_bar(stat = "identity", width = 0.7) +
+  scale_fill_manual(values = group_colors) +
+  geom_text(aes(label = label), vjust = -0.5, size = 3.5) +
+  scale_y_continuous(
+    limits = c(0, max(plot_data$percent) + 10 + max(length(my_comparisons_sig), 1)*8),
+    expand = c(0, 0)
+  ) +
+  labs(
+    title = plot_title,
+    subtitle = paste0("Fisher's Exact Test with ", toupper(correction_method), 
+                      " Correction (significant comparisons only)"),
+    x = x_axis_label,
+    y = y_axis_label
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5),
+    panel.grid.major.x = element_blank(),
+    legend.position = "none"
+  )
+
+if (length(my_comparisons_sig) > 0) {
+  p <- p + geom_signif(
+    comparisons = my_comparisons_sig,
+    annotations = annotations_sig$label,
+    y_position = y_positions,
+    tip_length = 0.02,
+    textsize = 3
+  )
+}
+
+print(p)
